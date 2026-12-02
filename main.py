@@ -1,25 +1,11 @@
-"""Trend-following cbBTC bot for the make.fun 24h BTC race (btc-race-24h-20261130-0200).
+"""Trend-following bot for the make.fun BTC 24h race (edition 20261201-1800).
 
-Strategy in one paragraph: costs on this venue are heavy (4 bps fee + 2 bps
-slippage + constant-product impact that grows with order size), so the bot
-trades rarely and only when a trend is clearly established. It follows a
-fast/slow EMA spread on 1-minute closes, confirms with medium-term momentum
-and a volatility ceiling, sizes each entry at a fixed fraction of equity
-(large enough to matter, small enough to keep impact near 10 bps a side),
-and leaves on a trend break, a trailing stop, or a hard stop. An equity
-drawdown breaker flattens everything and parks the bot if the day goes
-wrong. Everything is a deterministic function of the bars seen so far:
-no clock, no randomness, no files, no network.
-
-Optimisation round (same day, before entries closed): a parameter sweep
-over the dev window plus 36 synthetic regime windows (uptrend, downtrend,
-chop, high volatility, crash, pump; six seeds each) tightened the exits
-(trailing stop 1.4% -> 1.0%, spread exit 0.02% -> 0.15%), lowered the
-volatility ceiling (0.12% -> 0.10%) so entries wait for calmer tape, and
-made the bot stop after a single losing round trip instead of two. On
-the dev window that lifts net PnL from +3.76 to +6.09 USDC at a lower
-max drawdown (0.80% vs 0.88%), and across the synthetic suite it cuts
-the worst window from about -18 to about -9 USDC.
+One idea, applied patiently: only ride moves that are already established.
+A long entry needs the fast average clearly above the slow one, real
+momentum behind it, and a calm tape; anything less pays the ~26 bps
+round-trip cost for nothing. Exits are mechanical (spread fade, trailing
+stop, hard stop), entries are capped, and a drawdown breaker ends the
+day before a bad window can compound.
 """
 
 import os
@@ -27,183 +13,197 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
-import makefun_bars  # noqa: E402
+import makefun_bars as sdk
 
 SYMBOL = "CBBTC"
 
-# --- strategy parameters (minutes are 1-minute bars) -----------------------
-EMA_FAST = 40            # fast EMA length
-EMA_SLOW = 240           # slow EMA length
-MOMENTUM_BARS = 120      # lookback for the momentum confirmation
-VOL_BARS = 120           # lookback for the volatility estimate
-ENTRY_SPREAD = 0.0032    # min (EMA_FAST - EMA_SLOW) / price to enter
-EXIT_SPREAD = 0.0015     # exit when the spread falls to this or below
-ENTRY_MOMENTUM = 0.0090  # min price change over MOMENTUM_BARS to enter
-MAX_VOL = 0.0010         # skip entries when 1-minute return stdev is above this
-POSITION_FRACTION = 0.70 # share of equity spent on one entry
-TRAIL_STOP = 0.010       # exit if close falls this far below the peak close since entry
-HARD_STOP = 0.009        # exit if close falls this far below the entry reference close
-COOLDOWN_BARS = 90       # bars to wait after an exit before entering again
-MAX_ENTRIES = 3          # hard cap on entries per window: costs punish churn
-MAX_LOSSES = 1           # stop entering after this many losing round trips
-BREAKER_DRAWDOWN = 0.06  # flatten and halt for the day at this equity drawdown
-MAX_SLIPPAGE_BPS = 1500  # generous: fills normally land within ~30 bps of the close
-MIN_NOTIONAL = 1_000_000 # 1 USDC in quote units (the venue minimum)
+FAST_LEN = 40        # fast EMA length in bars
+SLOW_LEN = 240       # slow EMA length in bars
+MOM_LOOKBACK = 120   # bars over which momentum is measured
+VOL_LOOKBACK = 120   # bars of 1-minute returns feeding the volatility gauge
+
+SPREAD_IN = 0.0032   # (fast - slow) / price needed to enter
+SPREAD_OUT = 0.0015  # spread at or below this closes the position
+MOM_IN = 0.0090      # minimum relative move over MOM_LOOKBACK to enter
+VOL_MAX = 0.0010     # skip entries when return stdev is above this
+
+SIZE = 0.70          # share of equity one entry may spend
+TRAIL = 0.010        # exit if close falls this far under the peak close held
+STOP = 0.009         # exit if close falls this far under the entry close
+COOLDOWN = 90        # bars to sit out after an exit
+ENTRY_LIMIT = 3      # hard cap on entries for the whole window
+LOSS_LIMIT = 1       # one losing round trip ends new entries
+BREAKER_DD = 0.06    # equity drawdown that flattens and halts the bot
+SLIPPAGE_BPS = 1500  # order slippage cap (fills normally land far inside)
+MIN_QUOTE = 1_000_000  # venue minimum order: 1 USDC in quote units
 
 
-class Strategy:
-    """All mutable bot state; rebuilt from scratch on every hello."""
-
+class RaceBot:
     def __init__(self):
-        self.closes = []          # every CBBTC close seen, as ints (price_scale units)
+        self.closes = []
         self.ema_fast = None
         self.ema_slow = None
-        self.peak_close = None    # highest close since the current entry was decided
-        self.entry_ref = None     # close at the bar the current entry was decided on
-        self.cooldown_until = -1  # first seq at which a new entry is allowed
-        self.peak_equity = None   # highest equity seen (quote units)
-        self.halted = False       # drawdown breaker latch
-        self.entries_used = 0     # entries taken so far this window
-        self.losses = 0           # losing round trips so far this window
-        self.entry_equity = None  # equity when the current entry was decided
+        self.holding = False
+        self.entry_close = 0.0
+        self.peak_close = 0.0
+        self.equity_at_entry = 0
+        self.entries = 0
+        self.losses = 0
+        self.bars_since_exit = COOLDOWN  # the first entry need not wait
+        self.peak_equity = 0
+        self.halted = False
+        self.buy_pending = 0   # batches since a buy was sent, 0 = none
+        self.sell_pending = False
 
-    # -- indicator helpers ---------------------------------------------------
-    def _update_indicators(self, close):
-        self.closes.append(close)
-        kf = 2.0 / (EMA_FAST + 1)
-        ks = 2.0 / (EMA_SLOW + 1)
+    # -- indicator helpers -------------------------------------------------
+    def _push_close(self, price):
+        self.closes.append(price)
         if self.ema_fast is None:
-            self.ema_fast = float(close)
-            self.ema_slow = float(close)
-        else:
-            self.ema_fast += kf * (close - self.ema_fast)
-            self.ema_slow += ks * (close - self.ema_slow)
-
-    def _volatility(self):
-        """Stdev of the last VOL_BARS 1-minute log returns (0.0 while warming up)."""
-        n = len(self.closes)
-        if n < VOL_BARS + 1:
-            return 0.0
-        import math
-
-        rets = []
-        window = self.closes[-(VOL_BARS + 1):]
-        for prev, cur in zip(window, window[1:]):
-            rets.append(math.log(cur / prev))
-        mean = sum(rets) / len(rets)
-        var = sum((r - mean) ** 2 for r in rets) / len(rets)
-        return math.sqrt(var)
+            self.ema_fast = price
+            self.ema_slow = price
+            return
+        a_fast = 2.0 / (FAST_LEN + 1)
+        a_slow = 2.0 / (SLOW_LEN + 1)
+        self.ema_fast += a_fast * (price - self.ema_fast)
+        self.ema_slow += a_slow * (price - self.ema_slow)
 
     def _momentum(self):
-        """Price change over MOMENTUM_BARS, or None while there is not enough history."""
-        if len(self.closes) < MOMENTUM_BARS + 1:
-            return None
-        return self.closes[-1] / self.closes[-MOMENTUM_BARS - 1] - 1.0
+        if len(self.closes) <= MOM_LOOKBACK:
+            return 0.0
+        base = self.closes[-1 - MOM_LOOKBACK]
+        return self.closes[-1] / base - 1.0 if base else 0.0
 
+    def _volatility(self):
+        if len(self.closes) <= VOL_LOOKBACK:
+            return 0.0
+        window = self.closes[-1 - VOL_LOOKBACK:]
+        rets = [window[i] / window[i - 1] - 1.0 for i in range(1, len(window))]
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        return var ** 0.5
 
-_S = Strategy()
+    def _spread(self, price):
+        # Relative distance between the two averages: the trend gauge every
+        # entry and exit below is priced against.
+        if not price or self.ema_fast is None or self.ema_slow is None:
+            return 0.0
+        return (self.ema_fast - self.ema_slow) / price
 
+    # -- order helpers -----------------------------------------------------
+    def _sell_all(self, state):
+        pos = state.positions.get(SYMBOL)
+        if pos is None or pos.qty <= 0:
+            return []
+        self.sell_pending = True
+        return [{
+            "side": "sell",
+            "symbol": SYMBOL,
+            "qty": pos.qty,
+            "max_slippage_bps": SLIPPAGE_BPS,
+        }]
 
-def on_hello(state):
-    global _S
-    _S = Strategy()
-    _S.peak_equity = state.equity
+    # -- main callback -----------------------------------------------------
+    def on_batch(self, state, batch):
+        # Position truth comes from the account snapshot, never from hope:
+        # it absorbs fills, rejections and the harness's own flattening.
+        pos = state.positions.get(SYMBOL)
+        holding_now = pos is not None and pos.qty > 0
+        if holding_now and not self.holding:
+            self.holding = True
+            self.buy_pending = 0
+            self.equity_at_entry = state.equity
+            ref = state.close(SYMBOL)
+            self.entry_close = float(ref) if ref else 0.0
+            self.peak_close = self.entry_close
+        elif not holding_now and self.holding:
+            self.holding = False
+            self.sell_pending = False
+            self.bars_since_exit = 0
+            if state.equity < self.equity_at_entry:
+                self.losses += 1
+        if self.buy_pending:
+            self.buy_pending += 1
+            if self.buy_pending > 3:
+                self.buy_pending = 0  # the order died unfilled; free the slot
 
+        if state.equity > self.peak_equity:
+            self.peak_equity = state.equity
 
-def on_batch(state, batch):
-    s = _S
-    # Fold this batch's CBBTC bar (if any) into the indicators.
-    bar = None
-    for b in batch["bars"]:
-        if b["symbol"] == SYMBOL:
-            bar = b
-    if bar is not None:
-        s._update_indicators(int(bar["c"]))
-    if state.warming_up or bar is None:
-        return []
+        # Only bars that actually carry CBBTC move the indicators.
+        bar = None
+        for b in batch.get("bars", []):
+            if b.get("symbol") == SYMBOL:
+                bar = b
+                break
+        if bar is None:
+            return []
+        price = float(bar["c"])
+        self._push_close(price)
+        if not self.holding:
+            self.bars_since_exit += 1
 
-    close = int(bar["c"])
-    price = float(close)
-    holding = state.positions.get(SYMBOL)
-    held_qty = holding.qty if holding is not None else 0
+        # Drawdown breaker: flatten, then sit out the rest of the window.
+        if self.peak_equity and state.equity <= self.peak_equity * (1.0 - BREAKER_DD):
+            self.halted = True
+            if self.holding and not self.sell_pending:
+                return self._sell_all(state)
+            return []
+        if self.halted:
+            return []
 
-    # Equity drawdown breaker: track the peak, flatten and park on a bad day.
-    if s.peak_equity is None or state.equity > s.peak_equity:
-        s.peak_equity = state.equity
-    if (
-        not s.halted
-        and s.peak_equity
-        and state.equity < s.peak_equity * (1.0 - BREAKER_DRAWDOWN)
-    ):
-        s.halted = True
-        if held_qty > 0:
-            return [_sell_all(state, held_qty)]
-        return []
-    if s.halted:
-        return []
+        spread = self._spread(price)
 
-    spread = (s.ema_fast - s.ema_slow) / price if s.ema_slow else 0.0
+        if self.holding:
+            if price > self.peak_close:
+                self.peak_close = price
+            exit_now = (
+                spread <= SPREAD_OUT
+                or price <= self.peak_close * (1.0 - TRAIL)
+                or (self.entry_close and price <= self.entry_close * (1.0 - STOP))
+            )
+            if exit_now and not self.sell_pending:
+                return self._sell_all(state)
+            return []
 
-    if held_qty > 0:
-        # Manage the open position: peak tracking, stops, trend break.
-        if s.peak_close is None or close > s.peak_close:
-            s.peak_close = close
-        exit_now = False
-        if s.peak_close is not None and close < s.peak_close * (1.0 - TRAIL_STOP):
-            exit_now = True
-        if s.entry_ref is not None and close < s.entry_ref * (1.0 - HARD_STOP):
-            exit_now = True
-        if len(s.closes) >= EMA_SLOW and spread <= EXIT_SPREAD:
-            exit_now = True
-        if exit_now:
-            if s.entry_equity is not None and state.equity < s.entry_equity:
-                s.losses += 1
-            s.peak_close = None
-            s.entry_ref = None
-            s.entry_equity = None
-            s.cooldown_until = state.seq + COOLDOWN_BARS
-            return [_sell_all(state, held_qty)]
-        return []
+        # Flat: look for an entry, but only with a warm, calm, trending tape.
+        if self.buy_pending or self.sell_pending:
+            return []
+        if len(self.closes) <= SLOW_LEN or state.warming_up:
+            return []
+        if self.entries >= ENTRY_LIMIT or self.losses >= LOSS_LIMIT:
+            return []
+        if self.bars_since_exit < COOLDOWN:
+            return []
+        if spread < SPREAD_IN:
+            return []
+        if self._momentum() < MOM_IN:
+            return []
+        if self._volatility() > VOL_MAX:
+            return []
 
-    # Flat: look for an entry once the slow EMA is meaningful.
-    if len(s.closes) < EMA_SLOW + 10:
-        return []
-    if state.seq < s.cooldown_until:
-        return []
-    if s.entries_used >= MAX_ENTRIES or s.losses >= MAX_LOSSES:
-        return []
-    momentum = s._momentum()
-    if momentum is None:
-        return []
-    if spread <= ENTRY_SPREAD or momentum <= ENTRY_MOMENTUM:
-        return []
-    if s._volatility() > MAX_VOL:
-        return []
-    notional = int(min(state.cash, POSITION_FRACTION * state.equity))
-    if notional < MIN_NOTIONAL:
-        return []
-    s.entry_ref = close
-    s.peak_close = close
-    s.entry_equity = state.equity
-    s.entries_used += 1
-    return [
-        {
+        room = state.weight_room(SYMBOL)
+        budget = int(state.equity * SIZE)
+        if room is not None:
+            budget = min(budget, room)
+        notional = min(state.cash, budget)
+        if notional < MIN_QUOTE:
+            return []
+        self.entries += 1
+        self.buy_pending = 1
+        return [{
             "side": "buy",
             "symbol": SYMBOL,
             "notional_quote_units": notional,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }
-    ]
+            "max_slippage_bps": SLIPPAGE_BPS,
+        }]
 
 
-def _sell_all(state, qty):
-    return {
-        "side": "sell",
-        "symbol": SYMBOL,
-        "qty": qty,
-        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-    }
+_BOT = RaceBot()
+
+
+def on_batch(state, batch):
+    return _BOT.on_batch(state, batch)
 
 
 if __name__ == "__main__":
-    makefun_bars.run(on_batch, on_hello=on_hello)
+    sdk.run(on_batch)
